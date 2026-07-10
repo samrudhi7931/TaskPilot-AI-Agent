@@ -1,0 +1,82 @@
+What it actually is
+An AI agent that takes actions, not just answers questions. You give it a request in plain English; it decides on its own which tool to use, runs it, looks at the result, and decides the next step — looping until it has a final answer. This is called the ReAct loop (Reason → Act → Observe → repeat).
+
+Tech Stack — what's used and why
+Component	Tool	Role
+Agent orchestration	LangGraph (create_react_agent)	Runs the reason→act→observe loop automatically — the LLM decides which tool to call and when
+LLM	Groq (llama-3.3-70b-versatile)	The "brain" — must support tool-calling, which this model does
+Tools	Plain Python functions (@tool decorator)	The actual capabilities: read/write expenses, do math
+Backend	FastAPI	Exposes the agent as HTTP endpoints
+Database	PostgreSQL (via SQLAlchemy ORM)	Stores two things: (1) actual expense records, (2) a log of every agent run — which tools it called, in what order
+Local Postgres	Docker Compose	Spins up Postgres in a container so you don't install it on your machine
+Cloud hosting	Azure Container Apps + Azure Database for PostgreSQL	Where it runs when deployed publicly
+Architecture — the actual flow
+User: "I spent 450 on food, log it"
+        │
+        ▼
+POST /task
+        │
+   agent.py: run_task()
+        │
+        ▼
+  ┌─────────────────────────────────────────┐
+  │  LangGraph ReAct loop:                    │
+  │                                            │
+  │  1. LLM reads the query                   │
+  │  2. LLM decides: "I need add_expense tool" │
+  │  3. Tool runs → writes to Postgres         │
+  │  4. Result goes back to LLM                │
+  │  5. LLM decides: task done → final answer  │
+  └─────────────────────────────────────────┘
+        │
+        ▼
+Response: { answer: "Recorded expense of 450 under 'food'.",
+            steps: [ {tool_call: "add_expense", args: {...}},
+                     {tool_result: "..."} ] }
+        │
+        ▼
+Every run is ALSO saved to the task_logs table in Postgres
+For a query needing multiple tools (e.g. "how much did I spend on food, plus 200?"), the loop runs twice: once to call query_expenses, once to call calculator on the result — that's the "multi-step" part of "multi-step task."
+
+File-by-file breakdown
+File	Purpose
+app/tools.py	The 3 things the agent can actually do: add_expense (insert), query_expenses (read/filter/sum), calculator (safe math — uses Python's ast module, not eval(), so it can't execute arbitrary code)
+app/agent.py	Builds the LangGraph agent with those tools + the Groq LLM; runs the loop; logs every run to task_logs
+app/database.py	SQLAlchemy models: Expense table, TaskLog table; init_db() creates tables on startup
+app/main.py	FastAPI routes — /task (submit a request), /history (see past runs), /health
+app/config.py	Reads .env — API key, model name, database URL
+app/models.py	Request/response schemas (Pydantic) — what JSON goes in/out of the API
+How to run it — 3 ways
+Option A: Local dev (fastest for iterating on code)
+cd Desktop\TaskPilot-AI-Agent
+docker compose up db -d              # Postgres only, runs in background
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env               # paste your Groq key in
+uvicorn app.main:app --reload
+Open http://127.0.0.1:8000/docs.
+
+Option B: Docker Compose (app + DB together, one command)
+export GROQ_API_KEY=your_key_here
+docker compose up --build
+Proves the whole thing works as a portable package — this is what you'd show if asked "does it run outside your machine."
+
+Option C: Azure (public, live URL)
+export GROQ_API_KEY=your_key_here
+bash deploy/azure-deploy.sh
+This one script: creates a resource group → provisions a real managed Postgres (Azure Database for PostgreSQL) → builds your Docker image in Azure Container Registry → deploys it to Azure Container Apps → prints the public URL. Tear down with az group delete --name taskpilot-rg --yes --no-wait when you're done (so you don't get billed).
+
+How to actually use/test it
+POST /task
+{ "query": "I spent 450 on food for lunch, log it" }
+POST /task
+{ "query": "How much have I spent on food in total?" }
+GET /history
+Every /task response includes a steps array — the literal sequence of tool calls the agent made. That's your interview demo: you can point at real JSON output and say "here's exactly what it decided to do and why," not just describe it.
+
+Concepts to have ready for an interview
+"How is this different from a chatbot/RAG app?" — RAG retrieves static text and answers from it once. This agent reasons in a loop, decides which tool to use, and can chain multiple tool calls before answering.
+"How do you stop it from looping forever?" — MAX_ITERATIONS in .env (passed as recursion_limit to LangGraph) caps how many loop iterations it can take.
+"Why not use eval() for the calculator?" — eval() would let the LLM execute arbitrary Python if it ever got a malicious/weird expression; the ast-based evaluator only allows + - * /, nothing else can execute.
+"Why log every run to Postgres?" — traceability/debugging: if the agent gives a wrong answer, task_logs shows exactly which tools it called and in what order, so you can see where it went wrong.
